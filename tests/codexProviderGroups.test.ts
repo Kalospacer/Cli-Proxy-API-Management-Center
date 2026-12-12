@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ResourceDetailView } from '../src/features/providers/sheets/ResourceDetailView';
-import { ProviderResourceTable } from '../src/features/providers/components/ProviderResourceTable';
+import { ConnectionCard } from '@/features/providers/components/ConnectionCard';
+import { connectionCardSummary } from '@/features/providers/connectionCardSummary';
+import type { NativeSection } from '@/features/providers/types';
+import type { ProviderRecentUsageMap } from '@/components/providers/utils';
 import { normalizeConfigResponse } from '../src/services/api/transformers';
-import { buildOpenAIConfig, buildProviderGroups } from '../src/features/providers/useProviderWorkbench';
+import { buildOpenAIConfig, buildProviderGroups, buildNativeConnectionMembers } from '../src/features/providers/useProviderWorkbench';
 
 const group = (name: string, keys: string[]) => ({
   name,
@@ -12,6 +14,20 @@ const group = (name: string, keys: string[]) => ({
   models: [{ name: 'example-model' }],
   keys: keys.map((key) => ({ 'api-key': key })),
 });
+
+function renderConnection(section: NativeSection,usage: ProviderRecentUsageMap = new Map()) {
+  return renderToStaticMarkup(createElement(ConnectionCard,{
+    connection:{ title:section.name, defaultClaudeEndpoint:false,endpoint:section.baseUrl || null,keyCount:section.keyCount,...connectionCardSummary(section,usage) },
+    selected:false,disableMutations:false,onEdit:()=>undefined,onToggleDisabled:()=>undefined,
+  }));
+}
+
+function editableKeys(section:NativeSection) {
+  const input = {apiKey:'',name:'',baseUrl:'',proxyUrl:'',prefix:'',disabled:false,models:[],headers:[],excludedModelsText:''};
+  return buildNativeConnectionMembers('codex',section,section.members.map((resource,i)=>({
+    resource, input:{...input,weight:i+2},
+  }))).map(row=>[row.originalKeyIndex,row.config?.weight]);
+}
 
 describe('Codex provider groups', () => {
   test('retains distinct persisted groups alongside individual key views', () => {
@@ -22,14 +38,12 @@ describe('Codex provider groups', () => {
     expect(codexGroups).toHaveLength(2);
     expect(codexGroups?.map((entry) => entry.name)).toEqual(['first', 'second']);
     expect(codexGroups?.map((entry) => entry.apiKeyEntries.length)).toEqual([2, 1]);
-    const resources = buildProviderGroups(config).find((item) => item.id === 'codex')?.resources;
+    const resources = buildProviderGroups(config).find((item) => item.id === 'codex')?.nativeSections;
     expect(resources?.map((item) => item.name)).toEqual(['first', 'second']);
-    expect(resources?.map((item) => item.apiKeyEntryCount)).toEqual([2, 1]);
-    const markup = renderToStaticMarkup(createElement(ResourceDetailView, {
-      resource: resources![0],
-      onEditKey: () => undefined,
-    }));
-    expect(markup.match(/<button/g)).toHaveLength(2);
+    expect(resources?.map((item) => item.keyCount)).toEqual([2, 1]);
+    const markup = renderConnection(resources![0]);
+    expect(markup).toContain('<button');
+    expect(editableKeys(resources![0])).toEqual(Array.from({length:2} ,(_,i)=>[i,i+2]));
     expect(markup).not.toContain('fixture-a');
     expect(markup).not.toContain('fixture-b');
   });
@@ -37,13 +51,12 @@ describe('Codex provider groups', () => {
   test('33 keys from one persisted group produce one resource and 33 editable entries', () => {
     const keys = Array.from({ length: 33 }, (_, index) => `fixture-key-${index}`);
     const config = normalizeConfigResponse({ 'api-keys': { codex: [group('team', keys)] } });
-    const resources = buildProviderGroups(config).find((item) => item.id === 'codex')?.resources;
+    const resources = buildProviderGroups(config).find((item) => item.id === 'codex')?.nativeSections;
     expect(resources).toHaveLength(1);
-    expect(resources?.[0].apiKeyEntryCount).toBe(33);
-    const markup = renderToStaticMarkup(createElement(ResourceDetailView, {
-      resource: resources![0], onEditKey: () => undefined,
-    }));
-    expect(markup.match(/<button/g)).toHaveLength(33);
+    expect(resources?.[0].keyCount).toBe(33);
+    const markup = renderConnection(resources![0]);
+    expect(markup).toContain('<button');
+    expect(editableKeys(resources![0])).toEqual(Array.from({length:33} ,(_,i)=>[i,i+2]));
     expect(markup).not.toContain('fixture-key-0');
   });
 
@@ -56,17 +69,15 @@ describe('Codex provider groups', () => {
     });
     expect(config.codexProviderGroups?.[0].apiKeyEntries).toHaveLength(2);
     expect(config.codexProviderGroups?.[0].usageApiKeyEntries).toHaveLength(1);
-    const resource = buildProviderGroups(config).find((item) => item.id === 'codex')!.resources[0];
+    const resource = buildProviderGroups(config).find((item) => item.id === 'codex')!.nativeSections![0];
     const usage = new Map([['codex', new Map([['|same', {
       success: 5, failed: 2, recentRequests: [],
     }]])]]);
-    const markup = renderToStaticMarkup(createElement(ProviderResourceTable, {
-      resources: [resource], usageByProvider: usage,
-      onView: () => undefined, onEdit: () => undefined, onDelete: () => undefined,
-    }));
-    expect(markup).toContain(': 5</span>');
-    expect(markup).toContain(': 2</span>');
-    expect(markup).not.toContain(': 10</span>');
+    const markup = renderConnection(resource,usage);
+    expect(connectionCardSummary(resource,usage).usage).toMatchObject({success:5,failure:2});
+    expect(markup).toContain(' 5</span>');
+    expect(markup).toContain(' 2</span>');
+    expect(markup).not.toContain(' 10</span>');
   });
 
   test('reports mixed key status rather than claiming the whole group is active', () => {
@@ -76,9 +87,10 @@ describe('Codex provider groups', () => {
         keys: [{ 'api-key': 'one', 'excluded-models': ['*'] }, { 'api-key': 'two' }],
       }] },
     });
-    const resource = buildProviderGroups(config).find((item) => item.id === 'codex')?.resources[0];
-    expect(resource?.flags.mixedDisabled).toBe(true);
-    expect(resource?.disabled).toBe(false);
+    const resource = buildProviderGroups(config).find((item) => item.id === 'codex')!.nativeSections![0];
+    expect(resource.keyCount).toBe(2);
+    expect(connectionCardSummary(resource,new Map()).activeKeyCount).toBe(1);
+    expect(resource.members.map(m=>m.disabled)).toEqual([true,false]);
   });
 
   test('a newly inserted blank key does not resurrect a removed credential', () => {
@@ -92,7 +104,7 @@ describe('Codex provider groups', () => {
         { apiKey: '', existingApiKey: 'fixture-b', sourceIndex: 1, proxyUrl: '' },
         { apiKey: '', proxyUrl: '' },
       ],
-    }, existing, 'codex');
+    }, existing);
     expect(next.apiKeyEntries.map((entry) => entry.apiKey)).toEqual(['fixture-b']);
   });
 

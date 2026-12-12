@@ -86,7 +86,7 @@ export const PROVIDER_DESCRIPTORS: Record<ProviderBrand, ProviderDescriptor> = {
     sheetSize: 'md',
   },
   decisionGemini: { id: 'decisionGemini', ...groupedKeyDescriptor },
-  codex: { id: 'codex', ...groupedKeyDescriptor, supportsWebsockets: true },
+  codex: { id: 'codex', ...groupedKeyDescriptor, baseUrlRequired: true, supportsWebsockets: true },
   decisionOpenAI: { id: 'decisionOpenAI', ...groupedKeyDescriptor },
   typesafe: {
     id: 'typesafe',
@@ -157,7 +157,7 @@ export const PROVIDER_DESCRIPTORS: Record<ProviderBrand, ProviderDescriptor> = {
   },
   vertex: {
     id: 'vertex',
-    supportsRequestScopedErrors: false,
+    supportsRequestScopedErrors: true,
     supportsName: false,
     supportsApiKey: true,
     supportsDisabled: true,

@@ -1,23 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ApiCallRequest } from '@/services/api/apiCall';
 import { apiCallApi, getApiCallErrorMessage } from '@/services/api';
 import {
+  buildGeminiDecisionsEndpoint, buildGeminiDecisionsProbePayload,
+  buildOpenAIDecisionsEndpoint, buildOpenAIDecisionsProbePayload,
+  GEMINI_DECISIONS_PROBE_MODEL, OPENAI_DECISIONS_PROBE_MODEL,
   buildCodexResponsesEndpoint,
   buildClaudeMessagesEndpoint,
-  buildGeminiDecisionsEndpoint,
-  buildGeminiDecisionsProbePayload,
   buildGeminiGenerateContentEndpoint,
   buildInteractionsEndpoint,
   buildInteractionsProbePayload,
-  buildOpenAIDecisionsEndpoint,
-  buildOpenAIDecisionsProbePayload,
-  GEMINI_DECISIONS_PROBE_MODEL,
   INTERACTIONS_API_REVISION,
   buildOpenAIChatCompletionsEndpoint,
-  OPENAI_DECISIONS_PROBE_MODEL,
 } from '@/components/providers/utils';
 import { buildHeaderObject, hasHeader } from '@/utils/headers';
 import { getErrorMessage } from '@/utils/helpers';
 import type { ApiKeyEntryInput, ModelEntryInput, ProviderBrand } from '../../types';
+import { resolveProbeTransport } from './probeTransport';
+import { guardConfigConnection } from '@/services/api/configValue';
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_ANTHROPIC_VERSION = '2023-06-01';
@@ -53,6 +53,24 @@ const pickModel = (testModel: string | undefined, models: ModelEntryInput[]): st
   return '';
 };
 
+// Match the backend compatibility helper: trim, strip the last parenthesized suffix,
+// and compare names before aliases without changing the model sent by pickModel.
+const resolveModelConfig = (model: string, models: ModelEntryInput[]) => {
+  const normalize = (value: string): string => {
+    const trimmed = value.trim();
+    const lastOpen = trimmed.lastIndexOf('(');
+    return (lastOpen !== -1 && trimmed.endsWith(')') ? trimmed.slice(0, lastOpen) : trimmed)
+      .trim()
+      .toLowerCase();
+  };
+  const normalized = normalize(model);
+  if (!normalized) return undefined;
+  return (
+    models.find((entry) => normalize(entry.name) === normalized) ??
+    models.find((entry) => normalize(entry.alias ?? '') === normalized)
+  );
+};
+
 const resolveBearerToken = (headers: Record<string, string>): string => {
   const auth = Object.entries(headers).find(([k]) => k.toLowerCase() === 'authorization')?.[1];
   if (!auth) return '';
@@ -64,6 +82,7 @@ export interface UseConnectivityTestArgs {
   brand: ProviderBrand;
   baseUrl: string;
   proxyUrl?: string;
+  savedProxyUrl?: string;
   testModel?: string;
   models: ModelEntryInput[];
   formHeaders: Array<{ key: string; value: string }>;
@@ -95,6 +114,24 @@ export interface UseConnectivityTestResult {
   runClaude: () => Promise<void>;
 }
 
+async function requestProbe(request: ApiCallRequest, savedProxyUrl?: string) {
+  const checkConnection = guardConfigConnection();
+  const needsToken =
+    Object.values(request.header ?? {}).some((v) => v.includes('$TOKEN$')) ||
+    Boolean(request.data?.includes('$TOKEN$'));
+  const transport = await resolveProbeTransport(
+    request.proxy_url,
+    savedProxyUrl,
+    request.authIndex,
+    needsToken
+  );
+  checkConnection();
+  return apiCallApi.request(
+    { ...request, authIndex: transport.authIndex, proxy_url: transport.proxyUrl },
+    { timeout: DEFAULT_TIMEOUT_MS }
+  );
+}
+
 export function useConnectivityTest(
   args: UseConnectivityTestArgs,
   messages: ConnectivityErrorMessages
@@ -103,6 +140,7 @@ export function useConnectivityTest(
     brand,
     baseUrl,
     proxyUrl,
+    savedProxyUrl,
     testModel,
     models,
     formHeaders,
@@ -158,7 +196,9 @@ export function useConnectivityTest(
 
   const signature = useMemo(() => {
     const h = formHeaders.map((it) => `${it.key}:${it.value}`).join('|');
-    const m = models.map((it) => `${it.name}:${it.alias ?? ''}`).join('|');
+    const m = models
+      .map((it) => `${it.name}:${it.alias ?? ''}:${it.useMaxCompletionTokens === true}`)
+      .join('|');
     return [
       baseUrl,
       proxyUrl ?? '',
@@ -191,32 +231,19 @@ export function useConnectivityTest(
 
   const runOpenAIKey = useCallback(
     async (idx: number): Promise<boolean> => {
-      if (
-        brand !== 'openaiCompatibility' &&
-        brand !== 'codex' &&
-        brand !== 'decisionOpenAI' &&
-        brand !== 'decisionGemini'
-      ) {
-        return false;
-      }
+      if (brand !== 'openaiCompatibility' && brand !== 'codex') return false;
 
       const trimmedBase = baseUrl.trim();
-      const isDecisionBrand = brand === 'decisionOpenAI' || brand === 'decisionGemini';
-      if (!trimmedBase && !isDecisionBrand) {
+      if (!trimmedBase) {
         updateOpenaiStatus(idx, {
           state: 'error',
           message: messages.baseUrlRequired,
         });
         return false;
       }
-      const endpoint =
-        brand === 'decisionOpenAI'
-          ? buildOpenAIDecisionsEndpoint(trimmedBase)
-          : brand === 'decisionGemini'
-            ? buildGeminiDecisionsEndpoint(trimmedBase)
-            : brand === 'codex'
-              ? buildCodexResponsesEndpoint(trimmedBase)
-              : buildOpenAIChatCompletionsEndpoint(trimmedBase);
+      const endpoint = brand === 'codex'
+        ? buildCodexResponsesEndpoint(trimmedBase)
+        : buildOpenAIChatCompletionsEndpoint(trimmedBase);
       if (!endpoint) {
         updateOpenaiStatus(idx, {
           state: 'error',
@@ -235,13 +262,7 @@ export function useConnectivityTest(
         });
         return false;
       }
-      const model =
-        pickModel(testModel, models) ||
-        (brand === 'decisionOpenAI'
-          ? OPENAI_DECISIONS_PROBE_MODEL
-          : brand === 'decisionGemini'
-            ? GEMINI_DECISIONS_PROBE_MODEL
-            : '');
+      const model = pickModel(testModel, models);
       if (!model) {
         updateOpenaiStatus(idx, {
           state: 'error',
@@ -254,15 +275,7 @@ export function useConnectivityTest(
         'Content-Type': 'application/json',
         ...buildHeaderObject(formHeaders),
       };
-      if (brand === 'decisionGemini') {
-        if (!hasHeader(headerObj, 'x-goog-api-key')) {
-          if (entryKey) {
-            headerObj['x-goog-api-key'] = entryKey;
-          } else if (resolvedAuthIndex) {
-            headerObj['x-goog-api-key'] = '$TOKEN$';
-          }
-        }
-      } else if (!hasHeader(headerObj, 'authorization')) {
+      if (!hasHeader(headerObj, 'authorization')) {
         if (entryKey) {
           headerObj.Authorization = `Bearer ${entryKey}`;
         } else if (resolvedAuthIndex) {
@@ -273,33 +286,23 @@ export function useConnectivityTest(
       updateOpenaiStatus(idx, { state: 'loading', message: '' });
       setInFlight((n) => n + 1);
       try {
-        const result = await apiCallApi.request(
+        const result = await requestProbe(
           {
             authIndex: resolvedAuthIndex,
-            proxy_url:
-              entry?.proxyUrl?.trim() ||
-              (brand === 'codex' || isDecisionBrand ? proxyUrl?.trim() : undefined) ||
-              undefined,
+            proxy_url: entry?.proxyUrl ?? (brand === 'codex' ? proxyUrl : undefined),
             method: 'POST',
             url: endpoint,
             header: headerObj,
-            data:
-              brand === 'decisionOpenAI'
-                ? buildOpenAIDecisionsProbePayload(model)
-                : brand === 'decisionGemini'
-                  ? buildGeminiDecisionsProbePayload(model)
-                  : JSON.stringify(
-                      brand === 'codex'
-                        ? { model, input: 'Hi', stream: false }
-                        : {
-                            model,
-                            messages: [{ role: 'user', content: 'Hi' }],
-                            stream: false,
-                            max_tokens: 5,
-                          }
-                    ),
+            data: brand === 'codex' ? JSON.stringify({ model, input: 'Hi', stream: false }) : JSON.stringify({
+              model,
+              messages: [{ role: 'user', content: 'Hi' }],
+              stream: false,
+              ...(resolveModelConfig(model, models)?.useMaxCompletionTokens === true
+                ? { max_completion_tokens: 5 }
+                : { max_tokens: 5 }),
+            }),
           },
-          { timeout: DEFAULT_TIMEOUT_MS }
+          entry?.savedProxyUrl ?? (brand === 'codex' ? savedProxyUrl : undefined)
         );
         if (result.statusCode < 200 || result.statusCode >= 300) {
           throw new Error(getApiCallErrorMessage(result));
@@ -324,66 +327,54 @@ export function useConnectivityTest(
       formHeaders,
       messages,
       models,
-      proxyUrl,
       testModel,
+      proxyUrl,
+      savedProxyUrl,
       updateOpenaiStatus,
     ]
   );
 
   const runOpenAIAllKeys = useCallback(async (): Promise<void> => {
-    if (
-      brand !== 'openaiCompatibility' &&
-      brand !== 'codex' &&
-      brand !== 'decisionOpenAI' &&
-      brand !== 'decisionGemini'
-    ) {
-      return;
-    }
+    if (brand !== 'openaiCompatibility' && brand !== 'codex') return;
     const entries = apiKeyEntries ?? [];
     if (!entries.length) return;
     await Promise.all(entries.map((_, idx) => runOpenAIKey(idx)));
   }, [apiKeyEntries, brand, runOpenAIKey]);
 
   const runCodex = useCallback(async (): Promise<void> => {
-    if (brand !== 'codex' && brand !== 'meta' && brand !== 'xai' && brand !== 'decisionOpenAI')
-      return;
+    if (brand !== 'codex' && brand !== 'meta' && brand !== 'xai' && brand !== 'decisionOpenAI' && brand !== 'decisionGemini') return;
 
     const trimmedBase = baseUrl.trim();
-    if (!trimmedBase && brand !== 'decisionOpenAI') {
+    if (!trimmedBase && brand !== 'decisionOpenAI' && brand !== 'decisionGemini') {
       setCodexStatus({ state: 'error', message: messages.baseUrlRequired });
       return;
     }
 
-    const endpoint =
-      brand === 'decisionOpenAI'
-        ? buildOpenAIDecisionsEndpoint(trimmedBase)
-        : buildCodexResponsesEndpoint(trimmedBase);
+    const endpoint = brand === 'decisionOpenAI' ? buildOpenAIDecisionsEndpoint(trimmedBase)
+     : brand === 'decisionGemini' ? buildGeminiDecisionsEndpoint(trimmedBase) : buildCodexResponsesEndpoint(trimmedBase);
     if (!endpoint) {
       setCodexStatus({ state: 'error', message: messages.endpointInvalid });
       return;
     }
 
-    const model =
-      pickModel(testModel, models) ||
-      (brand === 'decisionOpenAI' ? OPENAI_DECISIONS_PROBE_MODEL : '');
+    const model = pickModel(testModel, models) || (brand === 'decisionOpenAI' ? OPENAI_DECISIONS_PROBE_MODEL
+      : brand === 'decisionGemini' ? GEMINI_DECISIONS_PROBE_MODEL : '');
     if (!model) {
       setCodexStatus({ state: 'error', message: messages.modelRequired });
       return;
     }
 
     const customHeaders = buildHeaderObject(formHeaders);
-    const firstEntry = brand === 'codex'
-      ? (apiKeyEntries ?? []).find((entry) =>
-          entry.apiKey.trim() || entry.existingApiKey?.trim() || entry.authIndex?.trim()
-        )
-      : undefined;
     const explicitKey = (apiKey ?? '').trim();
     const persistedKey = (fallbackApiKey ?? '').trim();
     const hasAuthorization = hasHeader(customHeaders, 'authorization');
-    const resolvedKey = explicitKey || persistedKey || firstEntry?.apiKey.trim() || firstEntry?.existingApiKey?.trim();
-    const resolvedAuthIndex = firstEntry?.authIndex?.trim() || (authIndex ?? '').trim() || undefined;
+    const entry = brand === 'codex'
+      ? apiKeyEntries?.find((e) => e.apiKey?.trim() || e.existingApiKey?.trim() || e.authIndex?.trim())
+      : undefined;
+    const resolvedKey = entry?.apiKey?.trim() || entry?.existingApiKey?.trim() || (entry ? '' : explicitKey || persistedKey);
+    const resolvedAuthIndex = entry?.authIndex?.trim() || (authIndex ?? '').trim() || undefined;
 
-    if (!resolvedKey && !hasAuthorization && !resolvedAuthIndex) {
+    if (!resolvedKey && !hasAuthorization && !resolvedAuthIndex && !(brand === 'decisionGemini' && hasHeader(customHeaders, 'x-goog-api-key'))) {
       setCodexStatus({ state: 'error', message: messages.apiKeyRequired });
       return;
     }
@@ -392,7 +383,9 @@ export function useConnectivityTest(
       'Content-Type': 'application/json',
       ...customHeaders,
     };
-    if (!hasHeader(headerObj, 'authorization')) {
+    if (brand === 'decisionGemini') {
+      if (!hasHeader(headerObj, 'x-goog-api-key') && !hasAuthorization) headerObj['x-goog-api-key'] = resolvedKey || '$TOKEN$';
+    } else if (!hasHeader(headerObj, 'authorization')) {
       if (resolvedKey) {
         headerObj.Authorization = `Bearer ${resolvedKey}`;
       } else if (resolvedAuthIndex) {
@@ -403,19 +396,21 @@ export function useConnectivityTest(
     setCodexStatus({ state: 'loading', message: '' });
     setInFlight((n) => n + 1);
     try {
-      const result = await apiCallApi.request(
+      const result = await requestProbe(
         {
           authIndex: resolvedAuthIndex,
-          proxy_url: firstEntry?.proxyUrl?.trim() || proxyUrl?.trim() || undefined,
+          proxy_url: entry?.proxyUrl ?? proxyUrl,
           method: 'POST',
           url: endpoint,
           header: headerObj,
-          data:
-            brand === 'decisionOpenAI'
-              ? buildOpenAIDecisionsProbePayload(model)
-              : JSON.stringify({ model, input: 'Hi', stream: false }),
+          data: brand === 'decisionOpenAI' ? buildOpenAIDecisionsProbePayload(model)
+          : brand === 'decisionGemini' ? buildGeminiDecisionsProbePayload(model) : JSON.stringify({
+            model,
+            input: 'Hi',
+            stream: false,
+          }),
         },
-        { timeout: DEFAULT_TIMEOUT_MS }
+        entry?.savedProxyUrl ?? savedProxyUrl
       );
       if (result.statusCode < 200 || result.statusCode >= 300) {
         throw new Error(getApiCallErrorMessage(result));
@@ -440,26 +435,23 @@ export function useConnectivityTest(
     messages,
     models,
     testModel,
+    savedProxyUrl,
     proxyUrl,
   ]);
 
   const runGemini = useCallback(async (): Promise<void> => {
-    if (brand !== 'gemini' && brand !== 'interactions' && brand !== 'decisionGemini') return;
+    if (brand !== 'gemini' && brand !== 'interactions') return;
 
-    const model =
-      pickModel(testModel, models) ||
-      (brand === 'decisionGemini' ? GEMINI_DECISIONS_PROBE_MODEL : '');
+    const model = pickModel(testModel, models);
     if (!model) {
       setGeminiStatus({ state: 'error', message: messages.modelRequired });
       return;
     }
 
     const endpoint =
-      brand === 'decisionGemini'
-        ? buildGeminiDecisionsEndpoint(baseUrl ?? '')
-        : brand === 'interactions'
-          ? buildInteractionsEndpoint(baseUrl ?? '')
-          : buildGeminiGenerateContentEndpoint(baseUrl ?? '', model);
+      brand === 'interactions'
+        ? buildInteractionsEndpoint(baseUrl ?? '')
+        : buildGeminiGenerateContentEndpoint(baseUrl ?? '', model);
     if (!endpoint) {
       setGeminiStatus({ state: 'error', message: messages.endpointInvalid });
       return;
@@ -495,26 +487,23 @@ export function useConnectivityTest(
     setGeminiStatus({ state: 'loading', message: '' });
     setInFlight((n) => n + 1);
     try {
-      const result = await apiCallApi.request(
+      const result = await requestProbe(
         {
           authIndex: resolvedAuthIndex,
-          proxy_url: proxyUrl?.trim() || undefined,
+          proxy_url: proxyUrl,
           method: 'POST',
           url: endpoint,
           header: headerObj,
-          data:
-            brand === 'decisionGemini'
-              ? buildGeminiDecisionsProbePayload(model)
-              : JSON.stringify(
-                  brand === 'interactions'
-                    ? buildInteractionsProbePayload(model)
-                    : {
-                        contents: [{ parts: [{ text: 'Hi' }] }],
-                        generationConfig: { maxOutputTokens: 8 },
-                      }
-                ),
+          data: JSON.stringify(
+            brand === 'interactions'
+              ? buildInteractionsProbePayload(model)
+              : {
+                  contents: [{ parts: [{ text: 'Hi' }] }],
+                  generationConfig: { maxOutputTokens: 8 },
+                }
+          ),
         },
-        { timeout: DEFAULT_TIMEOUT_MS }
+        savedProxyUrl
       );
       if (result.statusCode < 200 || result.statusCode >= 300) {
         throw new Error(getApiCallErrorMessage(result));
@@ -538,6 +527,7 @@ export function useConnectivityTest(
     messages,
     models,
     testModel,
+    savedProxyUrl,
     proxyUrl,
   ]);
 
@@ -584,10 +574,10 @@ export function useConnectivityTest(
     setClaudeStatus({ state: 'loading', message: '' });
     setInFlight((n) => n + 1);
     try {
-      const result = await apiCallApi.request(
+      const result = await requestProbe(
         {
           authIndex: resolvedAuthIndex,
-          proxy_url: proxyUrl?.trim() || undefined,
+          proxy_url: proxyUrl,
           method: 'POST',
           url: endpoint,
           header: headerObj,
@@ -597,7 +587,7 @@ export function useConnectivityTest(
             messages: [{ role: 'user', content: 'Hi' }],
           }),
         },
-        { timeout: DEFAULT_TIMEOUT_MS }
+        savedProxyUrl
       );
       if (result.statusCode < 200 || result.statusCode >= 300) {
         throw new Error(getApiCallErrorMessage(result));
@@ -621,6 +611,7 @@ export function useConnectivityTest(
     messages,
     models,
     testModel,
+    savedProxyUrl,
     proxyUrl,
   ]);
 
